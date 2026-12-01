@@ -6,19 +6,6 @@ import UniformTypeIdentifiers
 import CoreImage
 import ServiceManagement
 
-struct WallpaperItem: Codable {
-    let id: String
-    let title: String
-    let fileName: String
-    let importedFrom: String
-}
-
-struct SavedSettings: Codable {
-    var items: [WallpaperItem] = []
-    var selectedID: String?
-    var paused = false
-}
-
 final class WallpaperPreview: NSImageView {
     override func draw(_ dirtyRect: NSRect) {
         NSBezierPath(roundedRect: bounds, xRadius: 12, yRadius: 12).addClip()
@@ -92,6 +79,8 @@ final class UnifiedMenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var transparencySwitch: NSSwitch?
     private var nextButton: NSButton?
     private var pendingScreenRefresh: DispatchWorkItem?
+    private var pendingCleanup: DispatchWorkItem?
+    private var settingsOnDisk = false
     private var busy = false
     private var initialized = false
     private var status = "正在准备…"
@@ -118,11 +107,12 @@ final class UnifiedMenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     guard let identifier = app.bundleIdentifier else { return nil }
                     return UserDefaults(suiteName: identifier)?.data(forKey: "unifiedSettings")
                 }.first
-            if let data = defaults.data(forKey: "unifiedSettings") ?? legacySettings,
-               let saved = try? JSONDecoder().decode(SavedSettings.self, from: data) {
-                settings = saved
-                settings.items.removeAll { !fm.fileExists(atPath: library.appendingPathComponent($0.fileName).path) }
-                save()
+            if let data = defaults.data(forKey: "unifiedSettings") ?? legacySettings {
+                settings = try JSONDecoder().decode(SavedSettings.self, from: data)
+                settings.items.removeAll {
+                    !WallpaperItem.ownsFile(named: $0.fileName)
+                        || !fm.fileExists(atPath: library.appendingPathComponent($0.fileName).path)
+                }
             }
             if selected == nil {
                 let legacyPath = defaults.string(forKey: "sourcePath")
@@ -132,10 +122,16 @@ final class UnifiedMenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let candidates = [legacyURL].compactMap { $0 } + currentWallpapers
                 if let candidate = candidates.first(where: isUsableOriginal) {
                     let item = try importImage(candidate)
+                    if !settings.items.contains(where: { $0.id == item.id }) { settings.items.append(item) }
                     settings.selectedID = item.id
-                } else { settings.selectedID = settings.items.first?.id }
-                save()
+                }
             }
+            let libraryURL = library
+            settings.normalizeHistory { first, second in
+                fm.contentsEqual(atPath: libraryURL.appendingPathComponent(first.fileName).path,
+                                 andPath: libraryURL.appendingPathComponent(second.fileName).path)
+            }
+            save()
             initialized = true
             makeMenu()
             NotificationCenter.default.addObserver(self, selector: #selector(screenChanged), name: NSApplication.didChangeScreenParametersNotification, object: nil)
@@ -152,7 +148,53 @@ final class UnifiedMenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool { showWindow(); return true }
 
     private func save() {
-        if let data = try? JSONEncoder().encode(settings) { defaults.set(data, forKey: "unifiedSettings") }
+        settingsOnDisk = false
+        guard let data = try? JSONEncoder().encode(settings) else { return }
+        defaults.set(data, forKey: "unifiedSettings")
+        settingsOnDisk = defaults.synchronize()
+    }
+
+    private func scheduleCleanup() {
+        pendingCleanup?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.cleanUnusedWallpapers() }
+        pendingCleanup = work
+        // Allow wallpaper services to finish recording newly applied URLs first.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
+    }
+
+    private func cleanUnusedWallpapers() {
+        if !settingsOnDisk { save() }
+        guard settingsOnDisk, var protected = WallpaperFileProtection.references() else { return }
+        protected.formUnion(overlays.values.map { $0.generatedURL })
+        protected.formUnion((settings.queuedPaths ?? []).map { URL(fileURLWithPath: $0) })
+        let retained = Set(settings.items.map { $0.fileName })
+        // A wallpaper slideshow can reference an entire directory instead of its files.
+        func coveredByFolderChoice(_ folder: URL) -> Bool {
+            let path = folder.resolvingSymlinksInPath().standardizedFileURL.path + "/"
+            return protected.contains {
+                let choice = $0.resolvingSymlinksInPath().standardizedFileURL.path
+                return path.hasPrefix(choice.hasSuffix("/") ? choice : choice + "/")
+            }
+        }
+        do {
+            if !coveredByFolderChoice(library) {
+                try SavedSettings.removeUnusedOriginals(in: library, keeping: retained, protectedURLs: protected)
+            }
+            if !coveredByFolderChoice(generated) {
+                try WallpaperRenderCache(directory: generated).prune(
+                    retainingSourceIDs: settings.paused ? [] : retained, protectedURLs: protected)
+            }
+        } catch {
+            // Retry on the next launch, change of Space, or wallpaper change.
+            NSLog("Clear Bar: wallpaper cleanup deferred: %@", error.localizedDescription)
+        }
+    }
+
+    private func recordSelection(_ item: WallpaperItem, queuedPaths: [String]?) {
+        settings.remember(item)
+        if let queuedPaths { settings.queuedPaths = queuedPaths }
+        save()
+        updateLibraryUI()
     }
 
     private func managed(_ url: URL) -> Bool {
@@ -180,10 +222,8 @@ final class UnifiedMenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }) { return existing }
         let id = UUID().uuidString
         let fileName = id + ((type as String) == UTType.png.identifier ? ".png" : ".jpg")
-        try fm.copyItem(at: url, to: library.appendingPathComponent(fileName))
+        try fm.copyItem(at: url.resolvingSymlinksInPath(), to: library.appendingPathComponent(fileName))
         let item = WallpaperItem(id: id, title: url.deletingPathExtension().lastPathComponent, fileName: fileName, importedFrom: url.path)
-        settings.items.append(item)
-        save()
         return item
     }
 
@@ -295,7 +335,7 @@ final class UnifiedMenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Let the system's menu bar settle, then resample its current surface.
         let work = DispatchWorkItem { [weak self] in
             self?.pendingScreenRefresh = nil
-            self?.refresh(rebuildOverlay: true, adoptSystemWallpaper: false)
+            self?.refresh(adoptSystemWallpaper: false)
         }
         pendingScreenRefresh = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.7, execute: work)
@@ -303,21 +343,25 @@ final class UnifiedMenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func refreshManually() {
         pendingScreenRefresh?.cancel()
-        refresh(rebuildOverlay: true)
+        refresh()
     }
 
-    private func refresh(force: Bool = false, rebuildOverlay: Bool = false, adoptSystemWallpaper: Bool = true) {
+    private func refresh(force: Bool = false,
+                         adoptSystemWallpaper: Bool = true, requested: WallpaperItem? = nil,
+                         queuedPaths: [String]? = nil) {
         guard initialized, !busy else { return }
+        defer { scheduleCleanup() }
         if !conflictingApps().isEmpty {
             setStatus("旧版工具仍在运行，点透明开关即可接管全部屏幕。")
             return
         }
         if settings.paused {
             // A previously inactive Space or a reconnected screen can still point to an old render.
-            setStatus(restore() ? "正在使用系统菜单栏" : "未能恢复原图，请重新选择壁纸。")
+            let restored = restore()
+            setStatus(restored ? "正在使用系统菜单栏" : "未能恢复原图，请重新选择壁纸。")
             return
         }
-        guard sourceURL != nil else { setStatus("选择一张壁纸，自动开启多屏透明。") ; return }
+        var candidateItem = requested ?? selected
         guard !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency else {
             setStatus("系统“降低透明度”已打开。关闭该设置后，再点“启用透明”。")
             return
@@ -331,31 +375,26 @@ final class UnifiedMenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 for screen in screens {
                     if let current = NSWorkspace.shared.desktopImageURL(for: screen), !managed(current),
                        current.standardizedFileURL != sourceURL?.standardizedFileURL, isUsableOriginal(current) {
-                        let item = try importImage(current)
-                        settings.selectedID = item.id
-                        save()
-                        updateLibraryUI()
+                        candidateItem = try importImage(current)
                         break
                     }
                 }
             }
-            guard let sourceURL, let selected else { throw Failure.message("请先选择一张壁纸。") }
+            guard let candidateItem else { throw Failure.message("请先选择一张壁纸。") }
+            let inputURL = library.appendingPathComponent(candidateItem.fileName)
             var candidates: [(NSScreen, String, ScreenOverlay)] = []
             // Finish all image generation and view construction before
             // changing any display. A failed preparation preserves live output.
             for screen in screens {
                 let key = screenKey(screen)
-                let signature = "\(selected.id):\(screen.frame):\(screen.backingScaleFactor):\(menuHeight(screen))"
+                let signature = "\(candidateItem.id):\(screen.frame):\(screen.backingScaleFactor):\(menuHeight(screen))"
                 if !force, let active = overlays[key], active.signature == signature,
                    fm.fileExists(atPath: active.generatedURL.path) {
-                    if rebuildOverlay || !active.window.isVisible {
-                        candidates.append((screen, key, try makeOverlay(screen, strip: active.strip,
-                            generatedURL: active.generatedURL, signature: signature)))
-                    } else if NSWorkspace.shared.desktopImageURL(for: screen) != active.generatedURL {
-                        candidates.append((screen, key, active))
-                    }
+                    let overlay = try makeOverlay(screen, strip: active.strip,
+                                                  generatedURL: active.generatedURL, signature: signature)
+                    candidates.append((screen, key, overlay))
                 } else {
-                    candidates.append((screen, key, try prepare(screen, sourceURL: sourceURL, signature: signature)))
+                    candidates.append((screen, key, try prepare(screen, sourceURL: inputURL, signature: signature)))
                 }
             }
             var applied: [(NSScreen, URL?, [NSWorkspace.DesktopImageOptionKey: Any]?, String, ScreenOverlay)] = []
@@ -371,11 +410,11 @@ final class UnifiedMenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     applied.append((screen, oldURL, oldOptions, key, candidate))
                 }
             } catch {
-                for (screen, oldURL, options, key, candidate) in applied.reversed() {
+                for (screen, oldURL, options, _, candidate) in applied.reversed() {
                     if let oldURL, oldURL != candidate.generatedURL {
                         try? NSWorkspace.shared.setDesktopImageURL(oldURL, for: screen, options: options ?? imageOptions)
                     }
-                    if overlays[key] !== candidate { candidate.window.close() }
+                    candidate.window.close()
                 }
                 throw error
             }
@@ -383,12 +422,15 @@ final class UnifiedMenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
             for key in Array(overlays.keys) where !present.contains(key) { overlays.removeValue(forKey: key)?.window.close() }
             // Remove old surfaces before showing new ones. Otherwise a backdrop
             // can sample another Clear Bar window instead of the system glyphs.
-            for (_, _, _, key, candidate) in applied where overlays[key] !== candidate {
+            for (_, _, _, key, _) in applied {
                 overlays[key]?.window.close()
             }
             for (_, _, _, key, candidate) in applied {
                 candidate.window.orderFrontRegardless()
                 overlays[key] = candidate
+            }
+            if requested != nil || settings.selectedID != candidateItem.id {
+                recordSelection(candidateItem, queuedPaths: queuedPaths)
             }
             setStatus("已为 \(screens.count) 块屏幕启用透明菜单栏\n" + screens.map(\.localizedName).joined(separator: " · "))
         } catch { setStatus("更换未完成：\(error.localizedDescription)\n可重新选择壁纸，或暂停透明效果。") }
@@ -397,8 +439,14 @@ final class UnifiedMenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @discardableResult private func restore() -> Bool {
         guard let sourceURL else { return true }
         var success = true
+        let retained = Set(settings.items.map { $0.fileName })
         for screen in NSScreen.screens {
-            if let current = NSWorkspace.shared.desktopImageURL(for: screen), current.standardizedFileURL.path.hasPrefix(generated.path + "/") {
+            guard let current = NSWorkspace.shared.desktopImageURL(for: screen)?.standardizedFileURL else { continue }
+            let parent = current.deletingLastPathComponent().standardizedFileURL.path
+            let isExpiredOriginal = parent == library.standardizedFileURL.path
+                && WallpaperItem.ownsFile(named: current.lastPathComponent)
+                && !retained.contains(current.lastPathComponent)
+            if parent == generated.standardizedFileURL.path || isExpiredOriginal {
                 do { try NSWorkspace.shared.setDesktopImageURL(sourceURL, for: screen, options: imageOptions) }
                 catch { success = false }
             }
@@ -431,14 +479,23 @@ final class UnifiedMenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func choose(_ id: String) {
         guard let item = settings.items.first(where: { $0.id == id }) else { return }
+        choose(item)
+    }
+
+    private func choose(_ item: WallpaperItem, queuedPaths: [String]? = nil) {
         if settings.paused {
-            do { try applyOriginalWallpaper(library.appendingPathComponent(item.fileName)) }
-            catch { setStatus("更换壁纸未完成：\(error.localizedDescription)"); return }
+            do {
+                guard !NSScreen.screens.isEmpty else { throw Failure.message("未找到连接的显示器。") }
+                try applyOriginalWallpaper(library.appendingPathComponent(item.fileName))
+                recordSelection(item, queuedPaths: queuedPaths)
+                refresh(adoptSystemWallpaper: false)
+            } catch {
+                setStatus("更换壁纸未完成：\(error.localizedDescription)")
+                scheduleCleanup()
+            }
+        } else {
+            refresh(force: true, adoptSystemWallpaper: false, requested: item, queuedPaths: queuedPaths)
         }
-        settings.selectedID = id
-        save()
-        updateLibraryUI()
-        refresh(force: true, adoptSystemWallpaper: false)
     }
 
     @objc private func chooseImage() { openImages(multiple: false) }
@@ -446,7 +503,8 @@ final class UnifiedMenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func openImages(multiple: Bool) {
         let panel = NSOpenPanel()
-        panel.title = multiple ? "添加壁纸：之后点“下一张”即可切换" : "选择壁纸，自动应用到全部屏幕"
+        panel.title = multiple ? "选择最多 3 张壁纸" : "选择壁纸"
+        if multiple { panel.message = "应用第一张，其余两张可用“下一张”切换。轮到它们之前，请将原图保存在当前位置。" }
         panel.prompt = multiple ? "添加并应用" : "应用到全部屏幕"
         panel.allowedContentTypes = [.png, .jpeg]
         panel.canChooseDirectories = false
@@ -455,16 +513,34 @@ final class UnifiedMenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSApp.activate(ignoringOtherApps: true)
         guard panel.runModal() == .OK else { return }
         do {
-            var first: WallpaperItem?
-            for url in panel.urls { let item = try importImage(url); if first == nil { first = item } }
-            if let first { choose(first.id) }
+            var distinct: [URL] = []
+            for url in panel.urls {
+                if !distinct.contains(where: { fm.contentsEqual(atPath: $0.path, andPath: url.path) }) {
+                    distinct.append(url)
+                }
+                if distinct.count == SavedSettings.historyLimit { break }
+            }
+            guard let first = distinct.first else { return }
+            choose(try importImage(first), queuedPaths: distinct.dropFirst().map { $0.path })
         } catch { setStatus("无法添加：\(error.localizedDescription)") }
     }
 
     @objc private func nextImage() {
-        guard !settings.items.isEmpty else { chooseImage(); return }
-        let current = settings.items.firstIndex { $0.id == settings.selectedID } ?? -1
-        choose(settings.items[(current + 1) % settings.items.count].id)
+        var paths = settings.queuedPaths ?? []
+        if !paths.isEmpty {
+            let next = URL(fileURLWithPath: paths.removeFirst())
+            do {
+                choose(try importImage(next), queuedPaths: paths)
+            } catch {
+                settings.queuedPaths = paths
+                save()
+                updateLibraryUI()
+                setStatus("跳过无法读取的待选壁纸：\(next.lastPathComponent)")
+            }
+            return
+        }
+        guard let oldest = settings.items.last else { chooseImage(); return }
+        choose(oldest.id)
     }
 
     @objc private func selectFromMenu(_ sender: NSMenuItem) { if let id = sender.representedObject as? String { choose(id) } }
@@ -483,6 +559,7 @@ final class UnifiedMenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
             save()
             updateLibraryUI()
             setStatus("正在使用系统菜单栏")
+            scheduleCleanup()
         } else { setStatus("有屏幕未能恢复原图。请重试暂停，或到系统墙纸设置选择原图。") }
     }
 
@@ -534,7 +611,7 @@ final class UnifiedMenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add("下一张壁纸", #selector(nextImage))
         add("添加多张壁纸…", #selector(importMany))
         if !settings.items.isEmpty {
-            let recent = NSMenuItem(title: "壁纸库", action: nil, keyEquivalent: "")
+            let recent = NSMenuItem(title: "最近使用的壁纸", action: nil, keyEquivalent: "")
             let submenu = NSMenu()
             for wallpaper in settings.items {
                 let item = NSMenuItem(title: wallpaper.title, action: #selector(selectFromMenu(_:)), keyEquivalent: "")
@@ -670,7 +747,7 @@ final class UnifiedMenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
         next.widthAnchor.constraint(equalToConstant: 90).isActive = true
         add.widthAnchor.constraint(equalToConstant: 90).isActive = true
         rootStack.addArrangedSubview(actions)
-        rootStack.addArrangedSubview(label("壁纸库 · 点选切换", size: 10, weight: .medium, color: .secondaryLabelColor))
+        rootStack.addArrangedSubview(label("最近使用 · 最多保留 3 张", size: 10, weight: .medium, color: .secondaryLabelColor))
         let scroll = NSScrollView()
         scroll.hasHorizontalScroller = true
         scroll.hasVerticalScroller = false
@@ -711,7 +788,7 @@ final class UnifiedMenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let sourceURL { preview?.image = NSImage(contentsOf: sourceURL) }
         titleLabel?.stringValue = selected?.title ?? "尚未选择壁纸"
         transparencySwitch?.state = settings.paused || !conflictingApps().isEmpty ? .off : .on
-        nextButton?.isEnabled = settings.items.count > 1
+        nextButton?.isEnabled = settings.items.count > 1 || !(settings.queuedPaths ?? []).isEmpty
         if let gallery {
             for view in gallery.arrangedSubviews { gallery.removeArrangedSubview(view); view.removeFromSuperview() }
             for wallpaper in settings.items {
@@ -770,7 +847,10 @@ final class UnifiedMenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return .terminateCancel
     }
 
-    func applicationWillTerminate(_ notification: Notification) { pendingScreenRefresh?.cancel() }
+    func applicationWillTerminate(_ notification: Notification) {
+        pendingScreenRefresh?.cancel()
+        pendingCleanup?.cancel()
+    }
 }
 
 let application = NSApplication.shared

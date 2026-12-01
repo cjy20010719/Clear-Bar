@@ -3,14 +3,11 @@
 // Copyright 2026. Distributed with source under GPL-3.0-or-later.
 import Cocoa
 import QuartzCore
-import ImageIO
-import UniformTypeIdentifiers
 
 enum Failure: LocalizedError {
     case message(String)
     var errorDescription: String? {
-        if case .message(let message) = self { return message }
-        return nil
+        switch self { case .message(let message): return message }
     }
 }
 
@@ -99,4 +96,3 @@ final class OverlayWindow: NSWindow {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 }
-
