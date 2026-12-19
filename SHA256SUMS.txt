@@ -1,1 +1,1 @@
-6e31a5f4be99ab5e7170400abf41bf8347171e3142f4607b6943434e56c4b65c  Clear-Bar-macOS-arm64.zip
+b5ebe0369229f04bc5cc1807ca4b4b9b8d89cb4cf55a46b64bcde825abae93e7  Clear-Bar-macOS-arm64.zip
